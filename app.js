@@ -227,11 +227,6 @@ const head = (title, back, extra = '') => `<div class="row between"><button clas
 const nav = on => `<nav class="bn" aria-label="Glavni meni"><button class="${on === 'today' ? 'on' : ''}" data-act="go" data-v="today">${IC.cal}Danes</button><button class="fab" data-act="scan" aria-label="Skeniraj izdelek">${IC.scan}</button><button class="${on === 'batches' ? 'on' : ''}" data-act="go" data-v="batches">${IC.pot}Kuhe</button></nav>`;
 const tgtLabel = () => S.target.type === 'batch' && S.batches[S.target.batch] ? 'kuho »' + S.batches[S.target.batch].name + '«' : MACC[S.target.meal];
 
-function backupDue() {
-  const n = Object.keys(S.products).length; if (n < 5) return false;
-  const last = S.settings.lastExport; return !last || Date.now() - last > 14 * 864e5;
-}
-
 const MACROS = [['protein', 'Beljakovine', '--p', '--p'], ['carb', 'Ogljikovi h.', '--c', '--cbar'], ['fat', 'Maščobe', '--f', '--f']];
 function plainCard(tot) {
   const pk = tot.protein * 4, ck = tot.carb * 4, fk = tot.fat * 9, sum = pk + ck + fk;
@@ -290,7 +285,6 @@ function vToday() {
     </div>`;
   }).join('');
   return `<div class="wrap">
-  ${backupDue() ? `<button class="note w" data-act="go" data-v="settings" style="border:0;text-align:left;width:100%">Podatki so samo na tem telefonu. Naredi varnostno kopijo →</button>` : ''}
   <div class="row between" style="align-items:flex-end">
     <div><div class="sub" style="font-weight:500">${esc(dLabel(S.date))}</div><h1>${isToday ? 'Danes' : 'Dnevnik'}</h1></div>
     <div class="row" style="gap:8px">${isToday ? `<button class="icon" data-act="go" data-v="settings" aria-label="Nastavitve">${IC.gear}</button>` : `<button class="chip" data-act="toToday">Danes</button>`}
