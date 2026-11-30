@@ -61,16 +61,16 @@ function busy(t) { $('#busyT').textContent = t || ''; $('#busy').classList.toggl
 /* ---------- shramba (samo ta naprava) ---------- */
 const LS = {
   get(k, d) { try { const v = localStorage.getItem('sh:' + k); return v ? JSON.parse(v) : d; } catch (e) { return d; } },
-  set(k, v) { try { localStorage.setItem('sh:' + k, JSON.stringify(v)); Sync.touch(); return true; } catch (e) { toast('Shranjevanje ni uspelo – v brskalniku je zmanjkalo prostora'); return false; } },
+  set(k, v) { try { localStorage.setItem('sh:' + k, JSON.stringify(v)); return true; } catch (e) { toast('Shranjevanje ni uspelo – v brskalniku je zmanjkalo prostora'); return false; } },
   keys() { const o = []; try { for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); if (k && k.startsWith('sh:')) o.push(k); } } catch (e) {} return o; }
 };
 
 /* ---------- stanje ---------- */
 const S = {
-  view: 'loading', date: today(), products: {}, batches: {}, settings: {pots: [], lastExport: null},
+  view: 'loading', date: today(), products: {}, batches: {}, settings: {pots: [], lastExport: null, goals: {}},
   day: {entries: []}, target: {type:'meal', meal: defMeal(), batch: null}, scanList: [],
   cur: null, draft: null, curBatch: null, portion: null, edit: null, q: '',
-  delArm: false, restoreArm: false, cloudChoice: null, importData: null, persisted: null, camErr: null
+  delArm: false, importData: null, persisted: null, camErr: null
 };
 const saveProducts = () => LS.set('products', S.products);
 const saveBatches = () => LS.set('batches', S.batches);
@@ -90,55 +90,17 @@ function batchCalc(b) {
 const fracLabel = (p, s) => `${p === Math.round(p) ? p : fmt(p, 1)}/${s}`;
 const entryQty = e => e.portions != null ? `${fracLabel(e.portions, e.servings)} kuhe` : `${f0(e.grams)} g`;
 
-/* ---------- varnostna kopija v oblaku (Vercel Blob prek /api/backup) ---------- */
+/* ---------- ročna kopija (izvoz/uvoz .json) ---------- */
 function snapshot() {
   const data = {};
-  for (const k of LS.keys()) { if (k === 'sh:sync' || k === 'sh:syncDirty') continue; try { data[k] = JSON.parse(localStorage.getItem(k)); } catch (e) {} }
+  for (const k of LS.keys()) { try { data[k] = JSON.parse(localStorage.getItem(k)); } catch (e) {} }
   return {app: 'skener-hranil', v: 1, exported: new Date().toISOString(), data};
 }
 function applySnapshot(snap) {
-  for (const k of LS.keys()) if (k !== 'sh:sync') localStorage.removeItem(k);
+  for (const k of LS.keys()) localStorage.removeItem(k);
   for (const [k, v] of Object.entries(snap.data || {})) if (k.startsWith('sh:') && k !== 'sh:sync' && k !== 'sh:syncDirty') { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
   loadAll();
 }
-const hasLocalData = () => LS.keys().some(k => k === 'sh:products' || k.startsWith('sh:day:') || k === 'sh:batches');
-const Sync = {
-  cfg: {key: '', lastUp: null, err: ''}, timer: 0, running: false, again: false,
-  load() { try { const v = JSON.parse(localStorage.getItem('sh:sync') || 'null'); if (v && typeof v === 'object') this.cfg = {key: '', lastUp: null, err: '', ...v}; } catch (e) {} },
-  save() { try { localStorage.setItem('sh:sync', JSON.stringify(this.cfg)); } catch (e) {} },
-  on() { return !!this.cfg.key; },
-  setDirty(v) { try { if (v) localStorage.setItem('sh:syncDirty', '1'); else localStorage.removeItem('sh:syncDirty'); } catch (e) {} },
-  dirty() { try { return localStorage.getItem('sh:syncDirty') === '1'; } catch (e) { return false; } },
-  touch() { if (!this.on()) return; this.setDirty(true); clearTimeout(this.timer); this.timer = setTimeout(() => this.push(), 2500); },
-  req(method, body, key) {
-    const headers = {'x-sync-key': key || this.cfg.key};
-    if (body) headers['content-type'] = 'application/json';
-    return withTimeout(fetch('/api/backup', {method, headers, body, cache: 'no-store'}), 20000);
-  },
-  errText(status) { return status === 401 ? 'Napačen ključ.' : status === 503 ? 'Na Vercelu ni nastavljen SYNC_KEY.' : status === 502 ? 'Shramba Blob na Vercelu ni povezana ali ni dosegljiva.' : 'Napaka strežnika (' + status + ').'; },
-  async push() {
-    if (!this.on()) return;
-    if (this.running) { this.again = true; return; }
-    if (navigator.onLine === false) { this.cfg.err = 'Ni povezave – kopija bo narejena, ko bo splet spet na voljo.'; this.save(); return; }
-    this.running = true;
-    try {
-      const r = await this.req('PUT', JSON.stringify(snapshot()));
-      if (r.ok) { this.cfg.lastUp = Date.now(); this.cfg.err = ''; this.setDirty(false); }
-      else this.cfg.err = this.errText(r.status);
-    } catch (e) { this.cfg.err = 'Ni povezave – kopija bo narejena, ko bo splet spet na voljo.'; }
-    this.save(); this.running = false;
-    if (S.view === 'settings') render();
-    if (this.again) { this.again = false; if (this.dirty()) this.push(); }
-  },
-  async pull(key) {
-    const r = await this.req('GET', null, key);
-    if (r.status === 404) return {none: true};
-    if (!r.ok) return {status: r.status};
-    const j = await r.json();
-    if (!j || j.app !== 'skener-hranil' || typeof j.data !== 'object') return {status: 500};
-    return {snap: j};
-  }
-};
 
 /* ---------- Open Food Facts ---------- */
 function storeFrom(s) {
@@ -267,14 +229,57 @@ const tgtLabel = () => S.target.type === 'batch' && S.batches[S.target.batch] ? 
 
 function backupDue() {
   const n = Object.keys(S.products).length; if (n < 5) return false;
-  if (Sync.on() && Sync.cfg.lastUp && Date.now() - Sync.cfg.lastUp < 3 * 864e5) return false;
   const last = S.settings.lastExport; return !last || Date.now() - last > 14 * 864e5;
+}
+
+const MACROS = [['protein', 'Beljakovine', '--p', '--p'], ['carb', 'Ogljikovi h.', '--c', '--cbar'], ['fat', 'Maščobe', '--f', '--f']];
+function plainCard(tot) {
+  const pk = tot.protein * 4, ck = tot.carb * 4, fk = tot.fat * 9, sum = pk + ck + fk;
+  const pc = v => sum ? (v / sum * 100).toFixed(1) : 0;
+  return `<div class="card" style="display:flex;flex-direction:column;gap:14px">
+    <div class="row" style="align-items:baseline;gap:8px"><span class="num" style="font-size:48px;font-weight:700;letter-spacing:-.03em;line-height:1">${f0(tot.kcal)}</span><span class="sub" style="font-size:15px">kcal</span></div>
+    <div class="bar" role="img" aria-label="Delež energije iz beljakovin, ogljikovih hidratov in maščob"><div style="width:${pc(pk)}%;background:var(--p)"></div><div style="width:${pc(ck)}%;background:var(--cbar)"></div><div style="width:${pc(fk)}%;background:var(--f)"></div></div>
+    <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px">
+      ${MACROS.map(([k, l, , c]) => `<div><div class="row sub" style="gap:6px;font-size:12px;font-weight:500"><span class="dot" style="background:var(${c})"></span>${l}</div><div class="num" style="font-size:22px;font-weight:600">${fmt(tot[k])} <span class="sub">g</span></div></div>`).join('')}
+    </div>
+  </div>`;
+}
+// krožni graf: pct 0..1+ (nad 1 je krog poln), size v px
+function ring(pct, size, sw, col) {
+  const h = size / 2, r = h - sw / 2, c = 2 * Math.PI * r, p = Math.max(0, Math.min(1, pct || 0));
+  return `<svg width="${size}" height="${size}" viewBox="0 0 ${size} ${size}" aria-hidden="true"><circle cx="${h}" cy="${h}" r="${r}" fill="none" stroke="var(--line)" stroke-width="${sw}"/>${p > 0 ? `<circle cx="${h}" cy="${h}" r="${r}" fill="none" stroke="var(${col})" stroke-width="${sw}" stroke-linecap="round" stroke-dasharray="${(c * p).toFixed(2)} ${(c + 1).toFixed(2)}" transform="rotate(-90 ${h} ${h})"/>` : ''}</svg>`;
+}
+const pctTxt = (v, g) => `${Math.round(v / g * 100)} %`;
+function goalCard(tot) {
+  const G = goals();
+  let top;
+  if (G.kcal > 0) {
+    const left = G.kcal - tot.kcal, over = left < 0;
+    top = `<div class="row" style="gap:18px">
+      <div class="ring" role="img" aria-label="${f0(tot.kcal)} od ${f0(G.kcal)} kcal">${ring(tot.kcal / G.kcal, 136, 13, over ? '--warn' : '--acc')}
+        <div class="c"><span class="num" style="font-size:32px;font-weight:700;letter-spacing:-.03em;line-height:1">${f0(tot.kcal)}</span><span class="sub num">od ${f0(G.kcal)} kcal</span></div></div>
+      <div style="display:flex;flex-direction:column;gap:2px">
+        <div class="sub" style="font-weight:500">${over ? 'Čez cilj' : 'Še na voljo'}</div>
+        <div class="num" style="font-size:28px;font-weight:600;line-height:1.1;${over ? 'color:var(--warn)' : ''}">${f0(Math.abs(left))} <span class="sub" style="font-size:14px">kcal</span></div>
+        <div class="sub num">${pctTxt(tot.kcal, G.kcal)} dnevnega cilja</div>
+      </div></div>`;
+  } else {
+    top = `<div class="row" style="align-items:baseline;gap:8px"><span class="num" style="font-size:48px;font-weight:700;letter-spacing:-.03em;line-height:1">${f0(tot.kcal)}</span><span class="sub" style="font-size:15px">kcal</span></div>`;
+  }
+  const macro = ([k, l, tc, c]) => {
+    const g = G[k] > 0 ? G[k] : 0;
+    const label = `<div class="row sub" style="gap:6px;font-size:12px;font-weight:500;justify-content:center"><span class="dot" style="background:var(${c})"></span>${l}</div>`;
+    if (!g) return `<div class="mg">${label}<div class="num" style="font-size:22px;font-weight:600;height:76px;display:flex;align-items:center;justify-content:center">${fmt(tot[k])}&nbsp;<span class="sub">g</span></div><div class="sub">brez cilja</div></div>`;
+    return `<div class="mg">${label}<div class="ring" role="img" aria-label="${l}: ${fmt(tot[k])} od ${f0(g)} g">${ring(tot[k] / g, 76, 8, c)}<div class="c"><span class="num" style="font-size:18px;font-weight:600;line-height:1">${f0(tot[k])}</span><span class="sub num" style="font-size:11px">/ ${f0(g)} g</span></div></div><div class="sub num">${pctTxt(tot[k], g)}</div></div>`;
+  };
+  return `<div class="card" style="display:flex;flex-direction:column;gap:16px">
+    ${top}
+    <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;border-top:1px solid var(--line2);padding-top:14px">${MACROS.map(macro).join('')}</div>
+  </div>`;
 }
 
 function vToday() {
   const tot = zero(); S.day.entries.forEach(e => addN(tot, e.n));
-  const pk = tot.protein * 4, ck = tot.carb * 4, fk = tot.fat * 9, sum = pk + ck + fk;
-  const pc = v => sum ? (v / sum * 100).toFixed(1) : 0;
   const isToday = S.date === today();
   const meals = MEALS.map(m => {
     const es = S.day.entries.filter(e => e.meal === m); const kc = es.reduce((a, e) => a + (e.n.kcal || 0), 0);
@@ -285,20 +290,14 @@ function vToday() {
     </div>`;
   }).join('');
   return `<div class="wrap">
-  ${backupDue() ? `<button class="note w" data-act="go" data-v="settings" style="border:0;text-align:left;width:100%">${Sync.on() ? 'Varnostna kopija v oblaku ni uspela že nekaj dni. Preveri →' : 'Podatki so samo na tem telefonu. Vklopi varnostno kopijo →'}</button>` : ''}
+  ${backupDue() ? `<button class="note w" data-act="go" data-v="settings" style="border:0;text-align:left;width:100%">Podatki so samo na tem telefonu. Naredi varnostno kopijo →</button>` : ''}
   <div class="row between" style="align-items:flex-end">
     <div><div class="sub" style="font-weight:500">${esc(dLabel(S.date))}</div><h1>${isToday ? 'Danes' : 'Dnevnik'}</h1></div>
     <div class="row" style="gap:8px">${isToday ? `<button class="icon" data-act="go" data-v="settings" aria-label="Nastavitve">${IC.gear}</button>` : `<button class="chip" data-act="toToday">Danes</button>`}
       <button class="icon" data-act="day" data-v="-1" aria-label="Prejšnji dan">${IC.back}</button>
       <button class="icon" data-act="day" data-v="1" aria-label="Naslednji dan">${IC.next}</button></div>
   </div>
-  <div class="card" style="display:flex;flex-direction:column;gap:14px">
-    <div class="row" style="align-items:baseline;gap:8px"><span class="num" style="font-size:48px;font-weight:700;letter-spacing:-.03em;line-height:1">${f0(tot.kcal)}</span><span class="sub" style="font-size:15px">kcal</span></div>
-    <div class="bar" role="img" aria-label="Delež energije iz beljakovin, ogljikovih hidratov in maščob"><div style="width:${pc(pk)}%;background:var(--p)"></div><div style="width:${pc(ck)}%;background:var(--cbar)"></div><div style="width:${pc(fk)}%;background:var(--f)"></div></div>
-    <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px">
-      ${[['protein','Beljakovine','--p'],['carb','Ogljikovi h.','--cbar'],['fat','Maščobe','--f']].map(([k,l,c]) => `<div><div class="row sub" style="gap:6px;font-size:12px;font-weight:500"><span class="dot" style="background:var(${c})"></span>${l}</div><div class="num" style="font-size:22px;font-weight:600">${fmt(tot[k])} <span class="sub">g</span></div></div>`).join('')}
-    </div>
-  </div>
+  ${hasGoals() ? goalCard(tot) : plainCard(tot)}
   <div class="tiles">${[['sugar','Sladkorji'],['fiber','Vlaknine'],['salt','Sol'],['sat','Nasičene']].map(([k,l]) => `<div class="tile"><div class="l">${l}</div><div class="v num">${fN(k, tot[k])}<span class="sub" style="font-size:11px"> g</span></div></div>`).join('')}</div>
   <h2>Obroki</h2>${meals}
   </div>${nav('today')}`;
@@ -480,27 +479,30 @@ function vEdit() {
   <button class="btn" data-act="saveEdit">Shrani</button><button class="btn danger" data-act="delEdit">Odstrani</button></div>`;
 }
 
+const GOALK = ['kcal', 'protein', 'carb', 'fat'];
+const GOALL = {kcal: 'Energija kcal', protein: 'Beljakovine g', carb: 'Oglj. hidrati g', fat: 'Maščobe g'};
+const goals = () => S.settings.goals || {};
+const hasGoals = () => GOALK.some(k => goals()[k] > 0);
+function goalHint() {
+  const g = goals(), est = (g.protein || 0) * 4 + (g.carb || 0) * 4 + (g.fat || 0) * 9;
+  if (!est) return '';
+  const off = g.kcal > 0 && g.protein > 0 && g.carb > 0 && g.fat > 0 && Math.abs(est - g.kcal) / g.kcal > 0.1;
+  return `<div class="note${off ? ' w' : ''}">Makroji skupaj ≈ <strong class="num">${f0(est)} kcal</strong>${off ? ` – to se ne ujema s ciljem ${f0(g.kcal)} kcal.` : '.'}</div>`;
+}
 function vSettings() {
   const nP = Object.keys(S.products).length, nB = Object.keys(S.batches).length, nD = LS.keys().filter(k => k.startsWith('sh:day:')).length;
   const last = S.settings.lastExport ? new Date(S.settings.lastExport).toLocaleDateString('sl-SI') : 'še nikoli';
-  const up = Sync.cfg.lastUp ? new Date(Sync.cfg.lastUp).toLocaleString('sl-SI', {day: 'numeric', month: 'numeric', hour: '2-digit', minute: '2-digit'}) : 'še ni bilo';
-  const cloud = Sync.on()
-    ? `<div class="note">Samodejna kopija je vklopljena. Po vsaki spremembi se v nekaj sekundah shrani v tvojo zasebno shrambo na Vercelu.<br>Zadnja kopija: <strong class="num">${esc(up)}</strong></div>
-      ${Sync.cfg.err ? `<div class="note w">${esc(Sync.cfg.err)}</div>` : ''}
-      <div class="row"><button class="btn ghost" data-act="syncNow">Kopiraj zdaj</button><button class="btn ghost" data-act="restoreArm">Obnovi iz oblaka</button></div>
-      ${S.restoreArm ? `<div class="note w">Obnova <strong>zamenja</strong> podatke na tem telefonu z zadnjo kopijo v oblaku.</div><div class="row"><button class="btn danger" data-act="restoreGo">Zamenjaj podatke</button><button class="btn ghost" data-act="restoreCancel">Prekliči</button></div>` : ''}
-      <button class="btn danger" data-act="syncOff">Izklopi kopijo v oblak</button>`
-    : `<div class="sub">Vpiši ključ, ki si ga na Vercelu nastavil kot <span class="num">SYNC_KEY</span>. Na novem telefonu z istim ključem podatke obnoviš.</div>
-      <div class="row"><input type="text" id="skey" placeholder="ključ" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Ključ za varnostno kopijo"><button class="btn small" data-act="syncConnect">Poveži</button></div>
-      ${S.cloudChoice ? `<div class="note w">V oblaku že obstaja kopija z dne ${esc(S.cloudChoice.date)}, na tem telefonu pa so tudi podatki. Kaj obdržim?</div><button class="btn" data-act="cloudUseRemote">Obnovi iz oblaka (zamenja telefon)</button><button class="btn ghost" data-act="cloudUseLocal">Obdrži telefon (prepiše oblak)</button>` : ''}`;
+  const g = goals();
   return `<div class="wrap">${head('Nastavitve', 'today')}
   <div class="card" style="display:flex;flex-direction:column;gap:10px">
-    <h2 style="margin:0">Kopija v oblaku</h2>
-    ${cloud}
+    <h2 style="margin:0">Dnevni cilj</h2>
+    <div class="sub">Vrednosti, večje od 0, se prikažejo kot grafi na dnevnem pregledu. Pusti prazno, če cilja ne želiš.</div>
+    <div class="grid2">${GOALK.map(k => `<label class="nf" for="goal-${k}"><span>${GOALL[k]}</span><input id="goal-${k}" inputmode="decimal" value="${g[k] > 0 ? inVal(g[k]) : ''}" placeholder="0" autocomplete="off"></label>`).join('')}</div>
+    <div id="ghint">${goalHint()}</div>
   </div>
   <div class="card" style="display:flex;flex-direction:column;gap:10px">
-    <h2 style="margin:0">Ročna kopija</h2>
-    <div class="sub">Na telefonu: <span class="num">${nP}</span> živil, <span class="num">${nB}</span> kuh, <span class="num">${nD}</span> dni. Zadnji izvoz: ${esc(last)}.</div>
+    <h2 style="margin:0">Varnostna kopija</h2>
+    <div class="sub">Vsi podatki so samo na tej napravi. Na telefonu: <span class="num">${nP}</span> živil, <span class="num">${nB}</span> kuh, <span class="num">${nD}</span> dni. Zadnji izvoz: ${esc(last)}.</div>
     ${S.persisted === false ? '<div class="note w">Aplikacijo odpiraj z ikone na začetnem zaslonu, ne iz Safarija – tam iOS podatke prej pobriše.</div>' : ''}
     <button class="btn ghost" data-act="export">Izvozi kopijo (.json)</button>
     <label for="fImport" class="btn ghost" role="button" tabindex="0">Uvozi kopijo</label>
@@ -520,7 +522,7 @@ function render() {
 function go(v) {
   if (!CAM_VIEWS.has(v)) Cam.stop();
   else if (v !== 'scan') { Cam.on = false; clearTimeout(Cam.timer); }
-  S.view = v; S.delArm = false; S.restoreArm = false; S.cloudChoice = null; render(); window.scrollTo(0, 0);
+  S.view = v; S.delArm = false; render(); window.scrollTo(0, 0);
 }
 
 /* ---------- dejanja ---------- */
@@ -634,33 +636,8 @@ const A = {
     document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1500);
     render();
   },
-  importGo: () => { const d = S.importData; if (!d) return; applySnapshot({data: d.data}); S.importData = null; Sync.touch(); toast('Kopija uvožena'); go('today'); },
-  importCancel: () => { S.importData = null; render(); },
-  syncConnect: async () => {
-    const key = ($('#skey').value || '').trim(); if (key.length < 8) { toast('Ključ naj ima vsaj 8 znakov'); return; }
-    busy('Preverjam povezavo …');
-    let res; try { res = await Sync.pull(key); } catch (e) { res = {status: 0}; }
-    busy();
-    if (res.status != null) { toast(res.status ? Sync.errText(res.status) : 'Strežnik ni dosegljiv.'); return; }
-    Sync.cfg = {key, lastUp: null, err: ''}; Sync.save();
-    if (res.snap && !hasLocalData()) { applySnapshot(res.snap); toast('Podatki obnovljeni iz oblaka'); go('today'); return; }
-    if (res.snap) { S.cloudChoice = {snap: res.snap, date: new Date(res.snap.exported).toLocaleDateString('sl-SI')}; render(); return; }
-    Sync.setDirty(true); await Sync.push(); toast('Kopija v oblak je vklopljena'); render();
-  },
-  cloudUseRemote: () => { const c = S.cloudChoice; if (!c) return; applySnapshot(c.snap); Sync.cfg.lastUp = Date.now(); Sync.save(); S.cloudChoice = null; toast('Podatki obnovljeni iz oblaka'); go('today'); },
-  cloudUseLocal: async () => { S.cloudChoice = null; Sync.setDirty(true); await Sync.push(); toast('Kopija v oblak je vklopljena'); render(); },
-  syncNow: async () => { busy('Shranjujem v oblak …'); Sync.setDirty(true); await Sync.push(); busy(); toast(Sync.cfg.err || 'Kopija shranjena'); },
-  restoreArm: () => { S.restoreArm = true; render(); },
-  restoreCancel: () => { S.restoreArm = false; render(); },
-  restoreGo: async () => {
-    busy('Nalagam kopijo …');
-    let res; try { res = await Sync.pull(); } catch (e) { res = {status: 0}; }
-    busy();
-    if (res.none) { toast('V oblaku še ni kopije.'); return; }
-    if (!res.snap) { toast(res.status ? Sync.errText(res.status) : 'Strežnik ni dosegljiv.'); return; }
-    applySnapshot(res.snap); Sync.setDirty(false); toast('Podatki obnovljeni iz oblaka'); go('today');
-  },
-  syncOff: () => { Sync.cfg = {key: '', lastUp: null, err: ''}; Sync.save(); Sync.setDirty(false); render(); }
+  importGo: () => { const d = S.importData; if (!d) return; applySnapshot({data: d.data}); S.importData = null; toast('Kopija uvožena'); go('today'); },
+  importCancel: () => { S.importData = null; render(); }
 };
 
 document.addEventListener('click', e => {
@@ -671,7 +648,6 @@ document.addEventListener('keydown', e => {
   if ((e.key === 'Enter' || e.key === ' ') && e.target.matches('label[role=button]')) { e.preventDefault(); e.target.click(); }
   if (e.key === 'Enter' && e.target.id === 'code') A.codeGo();
   if (e.key === 'Enter' && e.target.id === 'bname') A.newBatch();
-  if (e.key === 'Enter' && e.target.id === 'skey') A.syncConnect();
 });
 document.addEventListener('input', e => {
   const id = e.target.id;
@@ -680,6 +656,7 @@ document.addEventListener('input', e => {
   else if (id === 'dname' || id.startsWith('dk-')) syncDraft();
   else if (id === 'serv') { const b = S.batches[S.curBatch], v = Math.round(num(e.target.value) || 0); b.servings = v > 0 ? Math.min(99, v) : null; $('#bnums').innerHTML = batchNums(b); }
   else if (id === 'pp') { S.portion.portions = num(e.target.value); updPortion(); }
+  else if (id.startsWith('goal-')) { const k = id.slice(5), v = num(e.target.value); S.settings.goals = {...goals(), [k]: v > 0 ? v : 0}; saveSettings(); $('#ghint').innerHTML = goalHint(); }
   else if (id === 'eg') { S.edit.q = num(e.target.value) || 0; const src = editSrc(); if (src) $('#ecalc').textContent = nLine(editN(src, S.edit.q)); }
 });
 document.addEventListener('change', e => {
@@ -718,15 +695,14 @@ function loadAll() {
     if (!('servings' in b)) { b.servings = null; b.eaten = 0; delete b.gross; delete b.tare; delete b.potId; }
   }
   const st = LS.get('settings', {}) || {};
-  S.settings = {pots: Array.isArray(st.pots) ? st.pots : [], lastExport: st.lastExport || null};
+  const gl = st.goals && typeof st.goals === 'object' ? st.goals : {};
+  S.settings = {pots: Array.isArray(st.pots) ? st.pots : [], lastExport: st.lastExport || null, goals: Object.fromEntries(GOALK.map(k => [k, +gl[k] > 0 ? +gl[k] : 0]))};
   S.date = today(); loadDay();
 }
 
-Sync.load();
+try { localStorage.removeItem('sh:sync'); localStorage.removeItem('sh:syncDirty'); } catch (e) {}
 loadAll();
 S.view = 'today'; render();
-if (Sync.on() && Sync.dirty()) Sync.push();
-window.addEventListener('online', () => { if (Sync.on() && Sync.dirty()) Sync.push(); });
 if (navigator.storage && navigator.storage.persist) navigator.storage.persist().then(v => { S.persisted = v; }).catch(() => {});
 const isLocal = ['localhost', '127.0.0.1'].includes(location.hostname) || location.hostname.endsWith('.local');
 if ('serviceWorker' in navigator) {

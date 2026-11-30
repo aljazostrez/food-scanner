@@ -2,11 +2,5 @@
   "name": "food-scanner",
   "private": true,
   "type": "module",
-  "description": "Skener hranil – statična PWA + ena funkcija za varnostno kopijo v Vercel Blob",
-  "engines": {
-    "node": ">=20"
-  },
-  "dependencies": {
-    "@vercel/blob": "2.8.2"
-  }
+  "description": "Skener hranil – statična PWA, vsi podatki ostanejo na napravi"
 }
