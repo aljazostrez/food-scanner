@@ -19,20 +19,17 @@ Spletna aplikacija za iPhone. Skeniraš črtno kodo, aplikacija prebere hranilne
 | `zxing/` | bralnik črtnih kod (zxing-wasm 2.2.4, reader build) |
 | `sw.js` | predpomnilnik za delovanje brez povezave; ob spremembah povečaj `VERSION` |
 | `vercel.json` | glave (kamera, predpomnjenje) |
+| `bs-config.cjs` | lokalni razvoj: strežnik z osveževanjem in samodejnim `git pull` |
 
 ## Lokalno (z avtomatskim osveževanjem)
 
 ```bash
-trap 'kill 0' EXIT; (while true; do git pull -q --ff-only 2>/dev/null; sleep 5; done) & npx --yes browser-sync start --server --files "*.html,*.css,*.js" --port 5173 --no-notify
+npx --yes browser-sync start --config bs-config.cjs
 ```
 
-PowerShell (Windows):
+V PowerShellu namesto `npx` napiši `npx.cmd`. Odpri http://localhost:5173.
 
-```powershell
-$dir = (Get-Location).Path; $pull = Start-Job { Set-Location $using:dir; while ($true) { git pull -q --ff-only 2>$null; Start-Sleep 5 } }; try { npx.cmd --yes browser-sync start --server --files "*.html,*.css,*.js" --port 5173 --no-notify } finally { Stop-Job $pull; Remove-Job $pull }
-```
-
-Na `localhost` se service worker ne registrira (da ne predpomni starih datotek). Kamera deluje na `localhost` in `https://`; za iPhone uporabi Vercel URL.
+`bs-config.cjs` streže datoteke brez predpomnjenja, vsakih 5 s naredi `git pull --ff-only` in ob vsaki spremembi osveži brskalnik (brez samodejnega pull-a: `NO_PULL=1`). Na `localhost` se service worker ne registrira (da ne predpomni starih datotek). Kamera deluje na `localhost` in `https://`; za iPhone uporabi Vercel URL.
 
 ## Deploy na Vercel
 
