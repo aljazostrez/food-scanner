@@ -20,13 +20,13 @@ Spletna aplikacija za iPhone. Skeniraš črtno kodo, aplikacija prebere hranilne
 | `api/backup.js` | Vercel funkcija: GET/PUT kopije v zasebni Blob, zaščiteno s `SYNC_KEY` |
 | `vercel.json` | glave (kamera, predpomnjenje) |
 
-## Lokalno
+## Lokalno (z avtomatskim osveževanjem)
 
 ```bash
-npx serve .
+trap 'kill 0' EXIT; (while true; do git pull -q --ff-only 2>/dev/null; sleep 5; done) & npx --yes browser-sync start --server --files "*.html,*.css,*.js" --port 5173 --no-notify
 ```
 
-Kamera deluje samo na `https://` ali `localhost`. Za preizkus na telefonu uporabi Vercel preview URL.
+Na `localhost` se service worker ne registrira (da ne predpomni starih datotek), `/api/backup` pa ne deluje (to je Vercel funkcija; za to `npx vercel dev`). Kamera deluje na `localhost` in `https://`; za iPhone uporabi Vercel URL.
 
 ## Deploy na Vercel
 

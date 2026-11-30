@@ -728,5 +728,9 @@ S.view = 'today'; render();
 if (Sync.on() && Sync.dirty()) Sync.push();
 window.addEventListener('online', () => { if (Sync.on() && Sync.dirty()) Sync.push(); });
 if (navigator.storage && navigator.storage.persist) navigator.storage.persist().then(v => { S.persisted = v; }).catch(() => {});
-if ('serviceWorker' in navigator) window.addEventListener('load', () => navigator.serviceWorker.register('/sw.js').catch(() => {}));
+const isLocal = ['localhost', '127.0.0.1'].includes(location.hostname) || location.hostname.endsWith('.local');
+if ('serviceWorker' in navigator) {
+  if (isLocal) navigator.serviceWorker.getRegistrations().then(rs => rs.forEach(r => r.unregister())).catch(() => {});
+  else window.addEventListener('load', () => navigator.serviceWorker.register('/sw.js').catch(() => {}));
+}
 })();
