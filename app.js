@@ -61,7 +61,7 @@ function busy(t) { $('#busyT').textContent = t || ''; $('#busy').classList.toggl
 /* ---------- shramba (samo ta naprava) ---------- */
 const LS = {
   get(k, d) { try { const v = localStorage.getItem('sh:' + k); return v ? JSON.parse(v) : d; } catch (e) { return d; } },
-  set(k, v) { try { localStorage.setItem('sh:' + k, JSON.stringify(v)); return true; } catch (e) { toast('Shranjevanje ni uspelo – v brskalniku je zmanjkalo prostora'); return false; } },
+  set(k, v) { try { localStorage.setItem('sh:' + k, JSON.stringify(v)); Sync.touch(); return true; } catch (e) { toast('Shranjevanje ni uspelo – v brskalniku je zmanjkalo prostora'); return false; } },
   keys() { const o = []; try { for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); if (k && k.startsWith('sh:')) o.push(k); } } catch (e) {} return o; }
 };
 
@@ -70,7 +70,7 @@ const S = {
   view: 'loading', date: today(), products: {}, batches: {}, settings: {pots: [], lastExport: null},
   day: {entries: []}, target: {type:'meal', meal: defMeal(), batch: null}, scanList: [],
   cur: null, draft: null, curBatch: null, portion: null, edit: null, q: '',
-  newPot: false, delArm: false, importData: null, persisted: null, camErr: null
+  delArm: false, restoreArm: false, cloudChoice: null, importData: null, persisted: null, camErr: null
 };
 const saveProducts = () => LS.set('products', S.products);
 const saveBatches = () => LS.set('batches', S.batches);
@@ -82,11 +82,63 @@ const openBatches = () => Object.values(S.batches).filter(b => !b.done).sort((a,
 function batchCalc(b) {
   const raw = zero(); let rawW = 0;
   (b.items || []).forEach(i => { addN(raw, scale(i.per100, i.grams)); rawW += i.grams; });
-  const tare = b.tare || 0, food = b.gross ? Math.max(0, b.gross - tare) : 0;
-  const per100 = food > 0 ? Object.fromEntries(K.map(k => [k, raw[k] / food * 100])) : null;
-  const rem = food > 0 ? food - (b.eaten || 0) : null;
-  return {raw, rawW, food, per100, rem};
+  const serv = b.servings > 0 ? b.servings : null;
+  const per1 = serv ? Object.fromEntries(K.map(k => [k, raw[k] / serv])) : null;
+  const rem = serv ? Math.max(0, serv - (b.eaten || 0)) : null;
+  return {raw, rawW, serv, per1, rem};
 }
+const fracLabel = (p, s) => `${p === Math.round(p) ? p : fmt(p, 1)}/${s}`;
+const entryQty = e => e.portions != null ? `${fracLabel(e.portions, e.servings)} kuhe` : `${f0(e.grams)} g`;
+
+/* ---------- varnostna kopija v oblaku (Vercel Blob prek /api/backup) ---------- */
+function snapshot() {
+  const data = {};
+  for (const k of LS.keys()) { if (k === 'sh:sync' || k === 'sh:syncDirty') continue; try { data[k] = JSON.parse(localStorage.getItem(k)); } catch (e) {} }
+  return {app: 'skener-hranil', v: 1, exported: new Date().toISOString(), data};
+}
+function applySnapshot(snap) {
+  for (const k of LS.keys()) if (k !== 'sh:sync') localStorage.removeItem(k);
+  for (const [k, v] of Object.entries(snap.data || {})) if (k.startsWith('sh:') && k !== 'sh:sync' && k !== 'sh:syncDirty') { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
+  loadAll();
+}
+const hasLocalData = () => LS.keys().some(k => k === 'sh:products' || k.startsWith('sh:day:') || k === 'sh:batches');
+const Sync = {
+  cfg: {key: '', lastUp: null, err: ''}, timer: 0, running: false, again: false,
+  load() { try { const v = JSON.parse(localStorage.getItem('sh:sync') || 'null'); if (v && typeof v === 'object') this.cfg = {key: '', lastUp: null, err: '', ...v}; } catch (e) {} },
+  save() { try { localStorage.setItem('sh:sync', JSON.stringify(this.cfg)); } catch (e) {} },
+  on() { return !!this.cfg.key; },
+  setDirty(v) { try { if (v) localStorage.setItem('sh:syncDirty', '1'); else localStorage.removeItem('sh:syncDirty'); } catch (e) {} },
+  dirty() { try { return localStorage.getItem('sh:syncDirty') === '1'; } catch (e) { return false; } },
+  touch() { if (!this.on()) return; this.setDirty(true); clearTimeout(this.timer); this.timer = setTimeout(() => this.push(), 2500); },
+  req(method, body, key) {
+    const headers = {'x-sync-key': key || this.cfg.key};
+    if (body) headers['content-type'] = 'application/json';
+    return withTimeout(fetch('/api/backup', {method, headers, body, cache: 'no-store'}), 20000);
+  },
+  errText(status) { return status === 401 ? 'Napačen ključ.' : status === 503 ? 'Na Vercelu ni nastavljen SYNC_KEY.' : status === 502 ? 'Shramba Blob na Vercelu ni povezana ali ni dosegljiva.' : 'Napaka strežnika (' + status + ').'; },
+  async push() {
+    if (!this.on()) return;
+    if (this.running) { this.again = true; return; }
+    if (navigator.onLine === false) { this.cfg.err = 'Ni povezave – kopija bo narejena, ko bo splet spet na voljo.'; this.save(); return; }
+    this.running = true;
+    try {
+      const r = await this.req('PUT', JSON.stringify(snapshot()));
+      if (r.ok) { this.cfg.lastUp = Date.now(); this.cfg.err = ''; this.setDirty(false); }
+      else this.cfg.err = this.errText(r.status);
+    } catch (e) { this.cfg.err = 'Ni povezave – kopija bo narejena, ko bo splet spet na voljo.'; }
+    this.save(); this.running = false;
+    if (S.view === 'settings') render();
+    if (this.again) { this.again = false; if (this.dirty()) this.push(); }
+  },
+  async pull(key) {
+    const r = await this.req('GET', null, key);
+    if (r.status === 404) return {none: true};
+    if (!r.ok) return {status: r.status};
+    const j = await r.json();
+    if (!j || j.app !== 'skener-hranil' || typeof j.data !== 'object') return {status: 500};
+    return {snap: j};
+  }
+};
 
 /* ---------- Open Food Facts ---------- */
 function storeFrom(s) {
@@ -215,6 +267,7 @@ const tgtLabel = () => S.target.type === 'batch' && S.batches[S.target.batch] ? 
 
 function backupDue() {
   const n = Object.keys(S.products).length; if (n < 5) return false;
+  if (Sync.on() && Sync.cfg.lastUp && Date.now() - Sync.cfg.lastUp < 3 * 864e5) return false;
   const last = S.settings.lastExport; return !last || Date.now() - last > 14 * 864e5;
 }
 
@@ -228,11 +281,11 @@ function vToday() {
     return `<div class="card" style="padding:6px 14px">
       <div class="row between" style="min-height:44px"><span style="font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.04em;color:var(--muted)">${m}${es.length ? ` · <span class="num" style="text-transform:none">${f0(kc)} kcal</span>` : ''}</span>
       <button class="icon" style="border:0;width:40px;height:40px" data-act="addTo" data-v="${m}" aria-label="Dodaj v ${MACC[m]}">${IC.plus}</button></div>
-      ${es.length ? `<div class="list">${es.map(e => `<button data-act="editEntry" data-v="${esc(e.id)}"><span style="min-width:0"><span class="ell" style="display:block;font-size:15px;font-weight:500">${esc(e.name)}</span><span class="num sub">${f0(e.grams)} g · B ${fmt(e.n.protein)} · OH ${fmt(e.n.carb)} · M ${fmt(e.n.fat)}</span></span><span class="num" style="font-weight:600;white-space:nowrap">${f0(e.n.kcal)}</span></button>`).join('')}</div>` : ''}
+      ${es.length ? `<div class="list">${es.map(e => `<button data-act="editEntry" data-v="${esc(e.id)}"><span style="min-width:0"><span class="ell" style="display:block;font-size:15px;font-weight:500">${esc(e.name)}</span><span class="num sub">${entryQty(e)} · B ${fmt(e.n.protein)} · OH ${fmt(e.n.carb)} · M ${fmt(e.n.fat)}</span></span><span class="num" style="font-weight:600;white-space:nowrap">${f0(e.n.kcal)}</span></button>`).join('')}</div>` : ''}
     </div>`;
   }).join('');
   return `<div class="wrap">
-  ${backupDue() ? `<button class="note w" data-act="go" data-v="settings" style="border:0;text-align:left;width:100%">Podatki so samo na tem telefonu. Naredi varnostno kopijo →</button>` : ''}
+  ${backupDue() ? `<button class="note w" data-act="go" data-v="settings" style="border:0;text-align:left;width:100%">${Sync.on() ? 'Varnostna kopija v oblaku ni uspela že nekaj dni. Preveri →' : 'Podatki so samo na tem telefonu. Vklopi varnostno kopijo →'}</button>` : ''}
   <div class="row between" style="align-items:flex-end">
     <div><div class="sub" style="font-weight:500">${esc(dLabel(S.date))}</div><h1>${isToday ? 'Danes' : 'Dnevnik'}</h1></div>
     <div class="row" style="gap:8px">${isToday ? `<button class="icon" data-act="go" data-v="settings" aria-label="Nastavitve">${IC.gear}</button>` : `<button class="chip" data-act="toToday">Danes</button>`}
@@ -276,7 +329,8 @@ function vScan() {
       <div class="grab" aria-hidden="true"></div>
       <div class="row"><input type="text" id="code" inputmode="numeric" placeholder="Vpiši številko kode" autocomplete="off" aria-label="Številka črtne kode"><button class="btn small ghost" data-act="codeGo" ${ready ? '' : 'disabled'}>Najdi</button></div>
       <button class="btn ghost" data-act="go" data-v="search" ${ready ? '' : 'disabled'}>${IC.search}Moja živila (brez kode)</button>
-      ${sl.length ? `<div><div class="sub" style="font-weight:600;padding-top:4px">Dodano v ${esc(tgtLabel())}</div><div class="list">${sl.map(i => `<div class="it"><span class="ell" style="font-weight:500">${esc(i.name)} <span class="sub num">· ${f0(i.grams)} g</span></span><span class="num" style="font-weight:600">${f0(i.kcal)}</span></div>`).join('')}</div></div>` : ''}
+      ${t.type === 'meal' && ob.length ? `<div><div class="sub" style="font-weight:600;padding:2px 0 6px">Porcija kuhe</div><div class="chips">${ob.map(b => { const c = batchCalc(b); return `<button class="chip" data-act="portionFor" data-v="${esc(b.id)}" ${c.serv ? '' : 'disabled'}>${IC.pot.replace('width="24" height="24"', 'width="16" height="16"')} ${esc(b.name)}${c.serv ? ` <span class="sub num">${f0(c.rem)}/${c.serv}</span>` : ''}</button>`; }).join('')}</div></div>` : ''}
+      ${sl.length ? `<div><div class="sub" style="font-weight:600;padding-top:4px">Dodano v ${esc(tgtLabel())}</div><div class="list">${sl.map(i => `<div class="it"><span class="ell" style="font-weight:500">${esc(i.name)} ${i.grams != null ? `<span class="sub num">· ${f0(i.grams)} g</span>` : ''}</span><span class="num" style="font-weight:600">${f0(i.kcal)}</span></div>`).join('')}</div></div>` : ''}
       <button class="btn" data-act="finishScan">Končano</button>
     </div>
   </div>`;
@@ -342,60 +396,65 @@ function vSearch() {
 
 function vBatches() {
   const ob = openBatches(), done = Object.values(S.batches).filter(b => b.done).sort((a, b) => b.created - a.created).slice(0, 15);
-  const card = b => { const c = batchCalc(b); return `<button class="card" data-act="openBatch" data-v="${esc(b.id)}" style="text-align:left;display:flex;justify-content:space-between;align-items:center;gap:12px;width:100%;color:var(--ink)"><span style="min-width:0"><span class="ell" style="display:block;font-weight:600">${esc(b.name)}</span><span class="sub">${esc(dLabel(b.date))} · ${(b.items || []).length} sestavin${c.rem != null ? ` · ostane <span class="num">${f0(Math.max(0, c.rem))} g</span>` : ''}</span></span><span class="num" style="font-weight:600;white-space:nowrap">${f0(c.raw.kcal)} kcal</span></button>`; };
+  const card = b => { const c = batchCalc(b); return `<button class="card" data-act="openBatch" data-v="${esc(b.id)}" style="text-align:left;display:flex;justify-content:space-between;align-items:center;gap:12px;width:100%;color:var(--ink)"><span style="min-width:0"><span class="ell" style="display:block;font-weight:600">${esc(b.name)}</span><span class="sub">${esc(dLabel(b.date))} · ${(b.items || []).length} sestavin${c.serv ? ` · ostane <span class="num">${fracLabel(c.rem, c.serv)}</span>` : ' · porcije niso določene'}</span></span><span class="num" style="font-weight:600;white-space:nowrap;text-align:right">${c.per1 ? `${f0(c.per1.kcal)}<span class="sub" style="display:block;font-weight:400">kcal/porcijo</span>` : `${f0(c.raw.kcal)} kcal`}</span></button>`; };
   return `<div class="wrap"><h1>Kuhe</h1>
   <div class="row"><input type="text" id="bname" placeholder="Ime nove kuhe, npr. Golaž" autocomplete="off" aria-label="Ime nove kuhe"><button class="btn small" data-act="newBatch">Nova</button></div>
-  ${ob.length ? ob.map(card).join('') : '<p class="sub">Ni odprtih kuh. Ustvari novo, poskeniraj sestavine in jih stehtaj surove.</p>'}
+  ${ob.length ? ob.map(card).join('') : '<p class="sub">Ni odprtih kuh. Ustvari novo, poskeniraj sestavine in določi število porcij.</p>'}
   ${done.length ? `<details><summary>Zaključene (${done.length})</summary><div style="display:flex;flex-direction:column;gap:10px">${done.map(card).join('')}</div></details>` : ''}
   </div>${nav('batches')}`;
 }
 
+const macroGrid = (n, big) => `<div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px">${[['protein','Beljakovine','--p'],['carb','Ogljikovi h.','--c'],['fat','Maščobe','--f']].map(([k,l,col]) => `<div><div class="sub" style="font-size:12px">${l}</div><div class="num" style="font-size:${big ? 18 : 16}px;font-weight:600;color:var(${col})">${fmt(n[k])} g</div></div>`).join('')}</div>
+  <div class="num sub" style="border-top:1px solid var(--line2);padding-top:10px">Sladkorji ${fmt(n.sugar)} · Vlaknine ${fmt(n.fiber)} · Sol ${fmt(n.salt, 2)} · Nasičene ${fmt(n.sat)} g</div>`;
 function batchNums(b) {
   const c = batchCalc(b);
-  return `<div class="row between" style="padding-top:8px;border-top:1px solid var(--line2)"><span class="sub">Hrana v loncu</span><span class="num" style="font-size:20px;font-weight:700">${c.food ? f0(c.food) + ' g' : '–'}</span></div>
-  ${c.per100 ? `<div class="tiles">${[['kcal','kcal',''],['protein','B',' g'],['carb','OH',' g'],['fat','M',' g']].map(([k,l,u]) => `<div class="tile"><div class="l">${l} / 100 g</div><div class="v num">${fN(k, c.per100[k])}${u}</div></div>`).join('')}</div>
-  <div class="sub">Pojedeno <span class="num">${f0(b.eaten || 0)} g</span> · v loncu ostane <strong class="num" style="color:var(--ink)">${f0(Math.max(0, c.rem))} g</strong></div>` : '<div class="sub">Po kuhanju stehtaj lonec s hrano in izberi posodo.</div>'}`;
+  if (!c.per1) return '<div class="sub">Vpiši, za koliko porcij je kuha, in izračunam hranila na porcijo.</div>';
+  return `<div class="row" style="align-items:baseline;gap:6px;padding-top:8px;border-top:1px solid var(--line2)"><span class="num" style="font-size:30px;font-weight:700;line-height:1">${f0(c.per1.kcal)}</span><span class="sub">kcal na porcijo (1/${c.serv})</span></div>
+  ${macroGrid(c.per1)}
+  <div class="sub">Pojedeno <span class="num">${fracLabel(b.eaten || 0, c.serv)}</span> · ostane <strong class="num" style="color:var(--ink)">${fracLabel(c.rem, c.serv)}</strong></div>`;
 }
 function vBatch() {
   const b = S.batches[S.curBatch]; if (!b) return vBatches();
-  const c = batchCalc(b), pots = S.settings.pots;
+  const c = batchCalc(b);
   return `<div class="wrap">
   ${head('', 'batches', `<span class="tag">Kuha · ${esc(dLabel(b.date))}</span>`)}
   <input type="text" id="bn" value="${esc(b.name)}" aria-label="Ime kuhe" style="font-size:22px;font-weight:700;border-color:transparent;background:transparent;padding:0">
   <div class="card" style="padding:4px 14px">
-    <div class="row between sub" style="padding:8px 0;font-weight:600;border-bottom:1px solid var(--line)"><span>Sestavine (surova teža)</span><span>kcal</span></div>
+    <div class="row between sub" style="padding:8px 0;font-weight:600;border-bottom:1px solid var(--line)"><span>Sestavine</span><span>kcal</span></div>
     <div class="list">${(b.items || []).map(i => `<button data-act="editItem" data-v="${esc(i.id)}"><span class="ell"><span style="font-weight:500">${esc(i.name)}</span><span class="sub num"> · ${f0(i.grams)} g</span></span><span class="num" style="font-weight:600">${f0((i.per100.kcal || 0) * i.grams / 100)}</span></button>`).join('') || '<div class="it sub">Še ni sestavin.</div>'}</div>
     <div class="row between" style="padding:8px 0"><button class="btn small ghost" style="border:0;padding:0;color:var(--acc)" data-act="addIng">${IC.plus}Dodaj sestavino</button><span class="num sub">${f0(c.rawW)} g · <strong style="color:var(--ink)">${f0(c.raw.kcal)} kcal</strong></span></div>
   </div>
-  <div class="card" style="display:flex;flex-direction:column;gap:10px">
-    <label class="f" for="gross" style="margin:0;font-size:13px;color:var(--ink)">Teža po kuhi (na tehtnici)</label>
-    <div class="row"><input id="gross" inputmode="decimal" value="${inVal(b.gross)}" placeholder="g" autocomplete="off" class="num" style="font-size:20px;font-weight:600;max-width:140px"><span class="sub">g, skupaj s posodo</span></div>
-    <div class="chips"><button class="chip ${!b.potId ? 'on' : ''}" data-act="pickPot" data-v="">Brez posode</button>${pots.map(p => `<button class="chip ${b.potId === p.id ? 'on' : ''}" data-act="pickPot" data-v="${esc(p.id)}">− ${esc(p.name)} <span class="num">${f0(p.w)} g</span></button>`).join('')}<button class="chip" data-act="newPot">+ posoda</button></div>
-    ${S.newPot ? `<div class="row"><input type="text" id="potName" placeholder="npr. velika kozica" aria-label="Ime posode"><input id="potW" inputmode="decimal" placeholder="g" aria-label="Teža posode v gramih" style="max-width:90px"><button class="btn small" data-act="addPot">Shrani</button></div>` : ''}
+  <div class="card" style="display:flex;flex-direction:column;gap:12px">
+    <label class="f" for="serv" style="margin:0;font-size:13px;color:var(--ink)">Število porcij</label>
+    <div class="row"><button class="icon" style="border-radius:14px;width:48px;height:48px;font-size:22px" data-act="servStep" data-v="-1" aria-label="Manj porcij">−</button>
+      <div class="big"><input id="serv" inputmode="numeric" value="${b.servings || ''}" placeholder="7" autocomplete="off"><span class="sub" style="font-size:18px">porcij</span></div>
+      <button class="icon" style="border-radius:14px;width:48px;height:48px;font-size:22px" data-act="servStep" data-v="1" aria-label="Več porcij">+</button></div>
     <div id="bnums" style="display:flex;flex-direction:column;gap:10px">${batchNums(b)}</div>
   </div>
-  <button class="btn" data-act="portion" ${c.per100 ? '' : 'disabled'}>Vpiši porcijo</button>
+  <button class="btn" data-act="portion" ${c.per1 ? '' : 'disabled'}>Dodaj porcijo v obrok</button>
   <div class="row"><button class="btn ghost" data-act="toggleDone">${b.done ? 'Ponovno odpri' : 'Zaključi kuho'}</button><button class="btn danger" data-act="delBatch">${S.delArm ? 'Res izbriši?' : 'Izbriši'}</button></div>
   </div>`;
 }
 
 function portionNums() {
   const P = S.portion, b = S.batches[P.batchId], c = batchCalc(b);
-  const net = Math.max(0, (P.grams || 0) - (P.tare || 0)), n = scale(c.per100, net);
-  return {net, n, c, html: `<div class="row" style="align-items:baseline;gap:6px"><span class="num" style="font-size:34px;font-weight:700;line-height:1">${f0(n.kcal)}</span><span class="sub">kcal${P.tare ? ` · neto <span class="num">${f0(net)} g</span>` : ''}</span></div>
-  <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px">${[['protein','Beljakovine','--p'],['carb','Ogljikovi h.','--c'],['fat','Maščobe','--f']].map(([k,l,col]) => `<div><div class="sub" style="font-size:12px">${l}</div><div class="num" style="font-size:18px;font-weight:600;color:var(${col})">${fmt(n[k])} g</div></div>`).join('')}</div>
-  <div class="num sub" style="border-top:1px solid var(--line2);padding-top:10px">Sladkorji ${fmt(n.sugar)} · Vlaknine ${fmt(n.fiber)} · Sol ${fmt(n.salt, 2)} · Nasičene ${fmt(n.sat)} g</div>
-  <div class="sub">V loncu ostane <strong class="num" style="color:var(--ink)">${f0(Math.max(0, c.rem - net))} g</strong>${net > 0 && c.rem - net > 0 ? ` ≈ ${fmt((c.rem - net) / net, 1)} takih porcij` : ''}</div>`};
+  const p = Math.max(0, P.portions || 0), n = Object.fromEntries(K.map(k => [k, c.per1[k] * p]));
+  return {p, n, c, html: `<div class="row" style="align-items:baseline;gap:6px"><span class="num" style="font-size:34px;font-weight:700;line-height:1">${f0(n.kcal)}</span><span class="sub">kcal</span></div>
+  ${macroGrid(n, true)}
+  <div class="sub">Po tem ostane <strong class="num" style="color:var(--ink)">${fracLabel(Math.max(0, c.rem - p), c.serv)}</strong> kuhe</div>`};
 }
 function vPortion() {
   const P = S.portion, b = S.batches[P.batchId]; if (!b) return vBatches();
-  const c = batchCalc(b), pn = portionNums();
-  return `<div class="wrap">${head(b.name, 'batch')}
-  <div class="num sub" style="margin-top:-6px">V loncu ${f0(c.food)} g · ${f0(c.per100.kcal)} kcal / 100 g</div>
+  const c = batchCalc(b); if (!c.per1) return vBatch();
+  const pn = portionNums();
+  return `<div class="wrap">${head(b.name, P.back)}
+  <div class="num sub" style="margin-top:-6px">${c.serv} porcij · ${f0(c.per1.kcal)} kcal na porcijo · ostane ${fracLabel(c.rem, c.serv)}</div>
   <div class="card" style="display:flex;flex-direction:column;gap:12px">
-    <label class="f" for="pg" style="margin:0">Na krožniku</label>
-    <div class="big"><input id="pg" inputmode="decimal" value="${inVal(P.grams)}" autocomplete="off"><span class="sub" style="font-size:20px">g</span></div>
-    <div class="chips">${S.settings.pots.map(p => `<button class="chip ${P.tareId === p.id ? 'on' : ''}" data-act="plate" data-v="${esc(p.id)}">− ${esc(p.name)} <span class="num">${f0(p.w)} g</span></button>`).join('')}<button class="chip" data-act="pq" data-v="4">¼ lonca</button><button class="chip" data-act="pq" data-v="rest">Ostanek</button></div>
+    <label class="f" for="pp" style="margin:0">Koliko porcij</label>
+    <div class="row"><button class="icon" style="border-radius:14px;width:48px;height:48px;font-size:22px" data-act="pStep" data-v="-0.5" aria-label="Manj">−</button>
+      <div class="big"><input id="pp" inputmode="decimal" value="${inVal(P.portions)}" autocomplete="off"><span class="sub num" style="font-size:18px">/ ${c.serv}</span></div>
+      <button class="icon" style="border-radius:14px;width:48px;height:48px;font-size:22px" data-act="pStep" data-v="0.5" aria-label="Več">+</button></div>
+    <div class="chips">${[0.5, 1, 2].map(v => `<button class="chip" data-act="pSet" data-v="${v}">${v === 0.5 ? '½' : v} porcij${v === 1 ? 'a' : v === 2 ? 'i' : 'e'}</button>`).join('')}${c.rem > 0 ? `<button class="chip" data-act="pSet" data-v="${c.rem}">Ostanek (${fracLabel(c.rem, c.serv)})</button>` : ''}</div>
   </div>
   <div class="card" id="pnums" style="display:flex;flex-direction:column;gap:12px">${pn.html}</div>
   <div><div class="f">Obrok</div><div class="chips">${MEALS.map(m => `<button class="chip ${P.meal === m ? 'on' : ''}" data-act="pMeal" data-v="${m}">${m}</button>`).join('')}</div></div>
@@ -408,39 +467,51 @@ function editSrc() {
   if (E.type === 'entry') return S.day.entries.find(x => x.id === E.id);
   const b = S.batches[S.curBatch]; return b && (b.items || []).find(x => x.id === E.id);
 }
-const editCalc = (p, g) => `${f0((p.kcal || 0) * g / 100)} kcal · B ${fmt((p.protein || 0) * g / 100)} · OH ${fmt((p.carb || 0) * g / 100)} · M ${fmt((p.fat || 0) * g / 100)}`;
+const nLine = n => `${f0(n.kcal)} kcal · B ${fmt(n.protein)} · OH ${fmt(n.carb)} · M ${fmt(n.fat)}`;
+const editN = (src, q) => src.portions != null ? Object.fromEntries(K.map(k => [k, (src.per1[k] || 0) * q])) : scale(src.per100, q);
 function vEdit() {
   const E = S.edit, src = editSrc(); if (!src) return E.type === 'entry' ? vToday() : vBatch();
-  if (E.grams == null) E.grams = src.grams;
+  const byP = src.portions != null;
+  if (E.q == null) E.q = byP ? src.portions : src.grams;
   return `<div class="wrap">${head(src.name, E.type === 'entry' ? 'today' : 'batch')}
-  <div class="card" style="display:flex;flex-direction:column;gap:12px"><label class="f" for="eg" style="margin:0">Količina</label>
-  <div class="big"><input id="eg" inputmode="decimal" value="${inVal(E.grams)}" autocomplete="off"><span class="sub" style="font-size:20px">g</span></div>
-  <div class="num sub" id="ecalc" style="text-align:center">${editCalc(src.per100, E.grams)}</div></div>
+  <div class="card" style="display:flex;flex-direction:column;gap:12px"><label class="f" for="eg" style="margin:0">${byP ? 'Porcij' : 'Količina'}</label>
+  <div class="big"><input id="eg" inputmode="decimal" value="${inVal(E.q)}" autocomplete="off"><span class="sub num" style="font-size:20px">${byP ? '/ ' + src.servings : 'g'}</span></div>
+  <div class="num sub" id="ecalc" style="text-align:center">${nLine(editN(src, E.q))}</div></div>
   <button class="btn" data-act="saveEdit">Shrani</button><button class="btn danger" data-act="delEdit">Odstrani</button></div>`;
 }
 
 function vSettings() {
   const nP = Object.keys(S.products).length, nB = Object.keys(S.batches).length, nD = LS.keys().filter(k => k.startsWith('sh:day:')).length;
   const last = S.settings.lastExport ? new Date(S.settings.lastExport).toLocaleDateString('sl-SI') : 'še nikoli';
+  const up = Sync.cfg.lastUp ? new Date(Sync.cfg.lastUp).toLocaleString('sl-SI', {day: 'numeric', month: 'numeric', hour: '2-digit', minute: '2-digit'}) : 'še ni bilo';
+  const cloud = Sync.on()
+    ? `<div class="note">Samodejna kopija je vklopljena. Po vsaki spremembi se v nekaj sekundah shrani v tvojo zasebno shrambo na Vercelu.<br>Zadnja kopija: <strong class="num">${esc(up)}</strong></div>
+      ${Sync.cfg.err ? `<div class="note w">${esc(Sync.cfg.err)}</div>` : ''}
+      <div class="row"><button class="btn ghost" data-act="syncNow">Kopiraj zdaj</button><button class="btn ghost" data-act="restoreArm">Obnovi iz oblaka</button></div>
+      ${S.restoreArm ? `<div class="note w">Obnova <strong>zamenja</strong> podatke na tem telefonu z zadnjo kopijo v oblaku.</div><div class="row"><button class="btn danger" data-act="restoreGo">Zamenjaj podatke</button><button class="btn ghost" data-act="restoreCancel">Prekliči</button></div>` : ''}
+      <button class="btn danger" data-act="syncOff">Izklopi kopijo v oblak</button>`
+    : `<div class="sub">Vpiši ključ, ki si ga na Vercelu nastavil kot <span class="num">SYNC_KEY</span>. Na novem telefonu z istim ključem podatke obnoviš.</div>
+      <div class="row"><input type="text" id="skey" placeholder="ključ" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Ključ za varnostno kopijo"><button class="btn small" data-act="syncConnect">Poveži</button></div>
+      ${S.cloudChoice ? `<div class="note w">V oblaku že obstaja kopija z dne ${esc(S.cloudChoice.date)}, na tem telefonu pa so tudi podatki. Kaj obdržim?</div><button class="btn" data-act="cloudUseRemote">Obnovi iz oblaka (zamenja telefon)</button><button class="btn ghost" data-act="cloudUseLocal">Obdrži telefon (prepiše oblak)</button>` : ''}`;
   return `<div class="wrap">${head('Nastavitve', 'today')}
   <div class="card" style="display:flex;flex-direction:column;gap:10px">
-    <h2 style="margin:0">Varnostna kopija</h2>
-    <div class="sub">Podatki so samo v tem brskalniku: <span class="num">${nP}</span> živil, <span class="num">${nB}</span> kuh, <span class="num">${nD}</span> dni. Zadnja kopija: ${esc(last)}.</div>
-    ${S.persisted === false ? '<div class="note w">Brskalnik lahko podatke sčasoma pobriše. Aplikacijo dodaj na začetni zaslon (Deli → Dodaj na začetni zaslon) in redno delaj kopije.</div>' : ''}
-    <button class="btn" data-act="export">Izvozi kopijo (.json)</button>
-    <label for="fImport" class="btn ghost" role="button" tabindex="0">Uvozi kopijo</label>
-    ${S.importData ? `<div class="note w">Uvoz bo <strong>zamenjal</strong> vse trenutne podatke s kopijo z dne ${esc(S.importData.date)}.</div><div class="row"><button class="btn danger" data-act="importGo">Zamenjaj podatke</button><button class="btn ghost" data-act="importCancel">Prekliči</button></div>` : ''}
+    <h2 style="margin:0">Kopija v oblaku</h2>
+    ${cloud}
   </div>
   <div class="card" style="display:flex;flex-direction:column;gap:10px">
-    <h2 style="margin:0">Posode in krožniki</h2>
-    ${S.settings.pots.length ? `<div class="list">${S.settings.pots.map(p => `<div class="it"><span>${esc(p.name)} <span class="sub num">· ${f0(p.w)} g</span></span><button class="chip" data-act="delPot" data-v="${esc(p.id)}" aria-label="Odstrani ${esc(p.name)}">Odstrani</button></div>`).join('')}</div>` : '<div class="sub">Posodo dodaš pri tehtanju kuhe.</div>'}
+    <h2 style="margin:0">Ročna kopija</h2>
+    <div class="sub">Na telefonu: <span class="num">${nP}</span> živil, <span class="num">${nB}</span> kuh, <span class="num">${nD}</span> dni. Zadnji izvoz: ${esc(last)}.</div>
+    ${S.persisted === false ? '<div class="note w">Aplikacijo odpiraj z ikone na začetnem zaslonu, ne iz Safarija – tam iOS podatke prej pobriše.</div>' : ''}
+    <button class="btn ghost" data-act="export">Izvozi kopijo (.json)</button>
+    <label for="fImport" class="btn ghost" role="button" tabindex="0">Uvozi kopijo</label>
+    ${S.importData ? `<div class="note w">Uvoz bo <strong>zamenjal</strong> vse trenutne podatke s kopijo z dne ${esc(S.importData.date)}.</div><div class="row"><button class="btn danger" data-act="importGo">Zamenjaj podatke</button><button class="btn ghost" data-act="importCancel">Prekliči</button></div>` : ''}
   </div>
   <p class="sub">Hranilne vrednosti: <a href="https://world.openfoodfacts.org" target="_blank" rel="noopener">Open Food Facts</a> (ODbL).</p>
   </div>`;
 }
 
 const VIEWS = {today: vToday, scan: vScan, product: vProduct, draft: vDraft, search: vSearch, batches: vBatches, batch: vBatch, portion: vPortion, edit: vEdit, settings: vSettings};
-const CAM_VIEWS = new Set(['scan', 'product', 'draft', 'search']);
+const CAM_VIEWS = new Set(['scan', 'product', 'draft', 'search', 'portion']);
 function render() {
   const v = VIEWS[S.view];
   $('#app').innerHTML = v ? v() : '<div class="wrap"><p class="sub">Nalagam …</p></div>';
@@ -449,7 +520,7 @@ function render() {
 function go(v) {
   if (!CAM_VIEWS.has(v)) Cam.stop();
   else if (v !== 'scan') { Cam.on = false; clearTimeout(Cam.timer); }
-  S.view = v; S.delArm = false; S.newPot = false; render(); window.scrollTo(0, 0);
+  S.view = v; S.delArm = false; S.restoreArm = false; S.cloudChoice = null; render(); window.scrollTo(0, 0);
 }
 
 /* ---------- dejanja ---------- */
@@ -472,7 +543,7 @@ const A = {
   day: v => { S.date = shiftKey(S.date, +v); loadDay(); render(); },
   toToday: () => { S.date = today(); loadDay(); render(); },
   addTo: m => { S.target = {type: 'meal', meal: m, batch: S.target.batch}; S.scanList = []; S.camErr = null; go('scan'); },
-  scan: () => { if (S.target.type === 'meal') S.target.meal = defMeal(); S.scanList = []; S.camErr = null; go('scan'); },
+  scan: () => { S.target = {type: 'meal', meal: defMeal(), batch: S.target.batch}; S.scanList = []; S.camErr = null; go('scan'); },
   tgtType: v => { S.target.type = v; if (v === 'batch' && !S.batches[S.target.batch]) { const ob = openBatches(); S.target.batch = ob[0] ? ob[0].id : null; } S.scanList = []; render(); },
   tgtMeal: v => { S.target.meal = v; render(); },
   tgtBatch: v => { S.target.batch = v; render(); },
@@ -512,68 +583,84 @@ const A = {
   manual: () => { S.draft = {code: '', name: S.q.trim(), store: '', n: {}, source: 'roka'}; go('draft'); },
   newBatch: () => {
     const name = ($('#bname').value || '').trim().slice(0, 80) || 'Kuha ' + new Date().toLocaleDateString('sl-SI');
-    const b = {id: 'b' + uid(), name, date: today(), created: Date.now(), items: [], gross: null, potId: '', tare: 0, eaten: 0, done: false};
+    const b = {id: 'b' + uid(), name, date: today(), created: Date.now(), items: [], servings: null, eaten: 0, done: false};
     S.batches[b.id] = b; saveBatches(); S.curBatch = b.id; go('batch');
   },
   openBatch: v => { S.curBatch = v; go('batch'); },
   addIng: () => { S.target = {type: 'batch', meal: S.target.meal, batch: S.curBatch}; S.scanList = []; S.camErr = null; go('scan'); },
-  pickPot: v => { const b = S.batches[S.curBatch], p = S.settings.pots.find(x => x.id === v); b.potId = p ? p.id : ''; b.tare = p ? p.w : 0; saveBatches(); render(); },
-  newPot: () => { S.newPot = !S.newPot; render(); },
-  addPot: () => {
-    const n = ($('#potName').value || '').trim(), w = num($('#potW').value);
-    if (!n || !w) { toast('Vpiši ime in težo posode'); return; }
-    S.settings.pots.push({id: 'p' + uid(), name: n.slice(0, 40), w}); saveSettings(); S.newPot = false; render();
-  },
-  delPot: v => { S.settings.pots = S.settings.pots.filter(p => p.id !== v); saveSettings(); render(); },
+  servStep: v => { const b = S.batches[S.curBatch]; b.servings = Math.max(1, Math.min(99, (b.servings || 0) + (+v))); saveBatches(); render(); },
   toggleDone: () => { const b = S.batches[S.curBatch]; b.done = !b.done; saveBatches(); go(b.done ? 'batches' : 'batch'); },
   delBatch: () => { if (!S.delArm) { S.delArm = true; render(); return; } delete S.batches[S.curBatch]; saveBatches(); go('batches'); },
-  portion: () => { const b = S.batches[S.curBatch]; if (!batchCalc(b).per100) return; S.portion = {batchId: b.id, grams: null, tare: 0, tareId: '', meal: defMeal()}; go('portion'); },
-  plate: v => { const p = S.settings.pots.find(x => x.id === v); if (!p) return; S.portion.grams = num($('#pg').value); if (S.portion.tareId === p.id) { S.portion.tareId = ''; S.portion.tare = 0; } else { S.portion.tareId = p.id; S.portion.tare = p.w; } render(); },
-  pq: v => { const c = batchCalc(S.batches[S.portion.batchId]); S.portion.tare = 0; S.portion.tareId = ''; S.portion.grams = Math.round(v === 'rest' ? Math.max(0, c.rem) : c.food / 4); render(); },
-  pMeal: v => { S.portion.grams = num($('#pg').value); S.portion.meal = v; render(); },
+  portion: () => { const b = S.batches[S.curBatch]; if (!batchCalc(b).per1) return; S.portion = {batchId: b.id, portions: 1, meal: defMeal(), back: 'batch'}; go('portion'); },
+  portionFor: v => { const b = S.batches[v]; if (!b || !batchCalc(b).per1) return; S.portion = {batchId: b.id, portions: 1, meal: S.target.meal, back: 'scan'}; go('portion'); },
+  pStep: v => { const el = $('#pp'); const p = Math.max(0.5, Math.round(((num(el.value) || 0) + (+v)) * 2) / 2); el.value = inVal(p); S.portion.portions = p; updPortion(); },
+  pSet: v => { $('#pp').value = inVal(+v); S.portion.portions = +v; updPortion(); },
+  pMeal: v => { S.portion.portions = num($('#pp').value); S.portion.meal = v; render(); },
   addPortion: () => {
-    S.portion.grams = num($('#pg').value);
-    const pn = portionNums(), b = S.batches[S.portion.batchId];
-    if (!(pn.net > 0)) { toast('Vpiši težo porcije'); return; }
-    if (S.date !== today()) { S.date = today(); loadDay(); }
-    S.day.entries.push({id: uid(), meal: S.portion.meal, name: b.name, grams: pn.net, per100: pn.c.per100, n: pn.n, kind: 'batch', refId: b.id}); saveDay();
-    b.eaten = (b.eaten || 0) + pn.net; saveBatches();
-    toast('Porcija dodana'); go('today');
+    S.portion.portions = num($('#pp').value);
+    const P = S.portion, pn = portionNums(), b = S.batches[P.batchId];
+    if (!(pn.p > 0)) { toast('Vpiši število porcij'); return; }
+    if (P.back !== 'scan' && S.date !== today()) { S.date = today(); loadDay(); }
+    S.day.entries.push({id: uid(), meal: P.meal, name: b.name, portions: pn.p, servings: pn.c.serv, per1: {...pn.c.per1}, n: pn.n, kind: 'batch', refId: b.id}); saveDay();
+    b.eaten = (b.eaten || 0) + pn.p; saveBatches();
+    if (P.back === 'scan') { S.target.meal = P.meal; S.scanList.push({name: `${b.name} ${fracLabel(pn.p, pn.c.serv)}`, grams: null, kcal: pn.n.kcal}); toast('Porcija dodana'); go('scan'); }
+    else { toast('Porcija dodana'); go('today'); }
   },
-  editEntry: v => { S.edit = {type: 'entry', id: v, grams: null}; go('edit'); },
-  editItem: v => { S.edit = {type: 'item', id: v, grams: null}; go('edit'); },
+  editEntry: v => { S.edit = {type: 'entry', id: v, q: null}; go('edit'); },
+  editItem: v => { S.edit = {type: 'item', id: v, q: null}; go('edit'); },
   saveEdit: () => {
-    const g = num($('#eg').value); if (!g || g <= 0) { toast('Vpiši količino'); return; }
+    const q = num($('#eg').value); if (!q || q <= 0) { toast('Vpiši količino'); return; }
     const E = S.edit, src = editSrc(); if (!src) return;
     if (E.type === 'entry') {
-      const delta = g - src.grams; src.grams = g; src.n = scale(src.per100, g); saveDay();
-      if (src.kind === 'batch' && S.batches[src.refId]) { const b = S.batches[src.refId]; b.eaten = Math.max(0, (b.eaten || 0) + delta); saveBatches(); }
+      const byP = src.portions != null, delta = q - (byP ? src.portions : src.grams);
+      if (byP) { src.portions = q; src.n = editN(src, q); } else { src.grams = q; src.n = scale(src.per100, q); }
+      saveDay();
+      if (byP && S.batches[src.refId]) { const b = S.batches[src.refId]; b.eaten = Math.max(0, (b.eaten || 0) + delta); saveBatches(); }
       go('today');
-    } else { src.grams = g; saveBatches(); go('batch'); }
+    } else { src.grams = q; saveBatches(); go('batch'); }
   },
   delEdit: () => {
     const E = S.edit, src = editSrc(); if (!src) return;
     if (E.type === 'entry') {
       S.day.entries = S.day.entries.filter(x => x.id !== E.id); saveDay();
-      if (src.kind === 'batch' && S.batches[src.refId]) { const b = S.batches[src.refId]; b.eaten = Math.max(0, (b.eaten || 0) - src.grams); saveBatches(); }
+      if (src.portions != null && S.batches[src.refId]) { const b = S.batches[src.refId]; b.eaten = Math.max(0, (b.eaten || 0) - src.portions); saveBatches(); }
       go('today');
     } else { const b = S.batches[S.curBatch]; b.items = b.items.filter(x => x.id !== E.id); saveBatches(); go('batch'); }
   },
   export: () => {
-    const data = {}; for (const k of LS.keys()) { try { data[k] = JSON.parse(localStorage.getItem(k)); } catch (e) {} }
-    S.settings.lastExport = Date.now(); saveSettings(); data['sh:settings'] = S.settings;
-    const blob = new Blob([JSON.stringify({app: 'skener-hranil', v: 1, exported: new Date().toISOString(), data}, null, 1)], {type: 'application/json'});
+    S.settings.lastExport = Date.now(); saveSettings();
+    const blob = new Blob([JSON.stringify(snapshot(), null, 1)], {type: 'application/json'});
     const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `skener-hranil-${today()}.json`;
     document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1500);
     render();
   },
-  importGo: () => {
-    const d = S.importData; if (!d) return;
-    for (const k of LS.keys()) localStorage.removeItem(k);
-    for (const [k, v] of Object.entries(d.data)) if (k.startsWith('sh:')) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
-    S.importData = null; loadAll(); toast('Kopija uvožena'); go('today');
+  importGo: () => { const d = S.importData; if (!d) return; applySnapshot({data: d.data}); S.importData = null; Sync.touch(); toast('Kopija uvožena'); go('today'); },
+  importCancel: () => { S.importData = null; render(); },
+  syncConnect: async () => {
+    const key = ($('#skey').value || '').trim(); if (key.length < 8) { toast('Ključ naj ima vsaj 8 znakov'); return; }
+    busy('Preverjam povezavo …');
+    let res; try { res = await Sync.pull(key); } catch (e) { res = {status: 0}; }
+    busy();
+    if (res.status != null) { toast(res.status ? Sync.errText(res.status) : 'Strežnik ni dosegljiv.'); return; }
+    Sync.cfg = {key, lastUp: null, err: ''}; Sync.save();
+    if (res.snap && !hasLocalData()) { applySnapshot(res.snap); toast('Podatki obnovljeni iz oblaka'); go('today'); return; }
+    if (res.snap) { S.cloudChoice = {snap: res.snap, date: new Date(res.snap.exported).toLocaleDateString('sl-SI')}; render(); return; }
+    Sync.setDirty(true); await Sync.push(); toast('Kopija v oblak je vklopljena'); render();
   },
-  importCancel: () => { S.importData = null; render(); }
+  cloudUseRemote: () => { const c = S.cloudChoice; if (!c) return; applySnapshot(c.snap); Sync.cfg.lastUp = Date.now(); Sync.save(); S.cloudChoice = null; toast('Podatki obnovljeni iz oblaka'); go('today'); },
+  cloudUseLocal: async () => { S.cloudChoice = null; Sync.setDirty(true); await Sync.push(); toast('Kopija v oblak je vklopljena'); render(); },
+  syncNow: async () => { busy('Shranjujem v oblak …'); Sync.setDirty(true); await Sync.push(); busy(); toast(Sync.cfg.err || 'Kopija shranjena'); },
+  restoreArm: () => { S.restoreArm = true; render(); },
+  restoreCancel: () => { S.restoreArm = false; render(); },
+  restoreGo: async () => {
+    busy('Nalagam kopijo …');
+    let res; try { res = await Sync.pull(); } catch (e) { res = {status: 0}; }
+    busy();
+    if (res.none) { toast('V oblaku še ni kopije.'); return; }
+    if (!res.snap) { toast(res.status ? Sync.errText(res.status) : 'Strežnik ni dosegljiv.'); return; }
+    applySnapshot(res.snap); Sync.setDirty(false); toast('Podatki obnovljeni iz oblaka'); go('today');
+  },
+  syncOff: () => { Sync.cfg = {key: '', lastUp: null, err: ''}; Sync.save(); Sync.setDirty(false); render(); }
 };
 
 document.addEventListener('click', e => {
@@ -584,19 +671,20 @@ document.addEventListener('keydown', e => {
   if ((e.key === 'Enter' || e.key === ' ') && e.target.matches('label[role=button]')) { e.preventDefault(); e.target.click(); }
   if (e.key === 'Enter' && e.target.id === 'code') A.codeGo();
   if (e.key === 'Enter' && e.target.id === 'bname') A.newBatch();
+  if (e.key === 'Enter' && e.target.id === 'skey') A.syncConnect();
 });
 document.addEventListener('input', e => {
   const id = e.target.id;
   if (id === 'grams') updProduct();
   else if (id === 'q') { S.q = e.target.value; $('#results').innerHTML = searchResults(); }
   else if (id === 'dname' || id.startsWith('dk-')) syncDraft();
-  else if (id === 'gross') { const b = S.batches[S.curBatch]; b.gross = num(e.target.value); $('#bnums').innerHTML = batchNums(b); }
-  else if (id === 'pg') { S.portion.grams = num(e.target.value); updPortion(); }
-  else if (id === 'eg') { S.edit.grams = num(e.target.value) || 0; const src = editSrc(); if (src) $('#ecalc').textContent = editCalc(src.per100, S.edit.grams); }
+  else if (id === 'serv') { const b = S.batches[S.curBatch], v = Math.round(num(e.target.value) || 0); b.servings = v > 0 ? Math.min(99, v) : null; $('#bnums').innerHTML = batchNums(b); }
+  else if (id === 'pp') { S.portion.portions = num(e.target.value); updPortion(); }
+  else if (id === 'eg') { S.edit.q = num(e.target.value) || 0; const src = editSrc(); if (src) $('#ecalc').textContent = nLine(editN(src, S.edit.q)); }
 });
 document.addEventListener('change', e => {
   const id = e.target.id;
-  if (id === 'gross') { const b = S.batches[S.curBatch]; b.gross = num(e.target.value); saveBatches(); render(); }
+  if (id === 'serv') { saveBatches(); render(); }
   else if (id === 'bn') { const b = S.batches[S.curBatch], n = e.target.value.trim(); if (n && n !== b.name) { b.name = n.slice(0, 80); saveBatches(); } }
   else if (id.startsWith('dk-')) { syncDraft(); $('#dwarn').innerHTML = draftWarn(S.draft.n); }
 });
@@ -625,14 +713,20 @@ document.addEventListener('visibilitychange', () => {
 function loadAll() {
   S.products = LS.get('products', {}) || {};
   S.batches = LS.get('batches', {}) || {};
-  for (const b of Object.values(S.batches)) b.items = b.items || [];
+  for (const b of Object.values(S.batches)) {
+    b.items = b.items || [];
+    if (!('servings' in b)) { b.servings = null; b.eaten = 0; delete b.gross; delete b.tare; delete b.potId; }
+  }
   const st = LS.get('settings', {}) || {};
   S.settings = {pots: Array.isArray(st.pots) ? st.pots : [], lastExport: st.lastExport || null};
   S.date = today(); loadDay();
 }
 
+Sync.load();
 loadAll();
 S.view = 'today'; render();
+if (Sync.on() && Sync.dirty()) Sync.push();
+window.addEventListener('online', () => { if (Sync.on() && Sync.dirty()) Sync.push(); });
 if (navigator.storage && navigator.storage.persist) navigator.storage.persist().then(v => { S.persisted = v; }).catch(() => {});
 if ('serviceWorker' in navigator) window.addEventListener('load', () => navigator.serviceWorker.register('/sw.js').catch(() => {}));
 })();
