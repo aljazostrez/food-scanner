@@ -5,7 +5,7 @@ Spletna aplikacija za iPhone. Skeniraš črtno kodo, aplikacija prebere hranilne
 - **Skener v živo** s kamero (zxing-wasm, brez strežnika).
 - **Open Food Facts API** za hranila. Kar najde, se shrani lokalno; kar ne najde, vneseš ročno in se zapomni.
 - **Kuhe:** kuha (npr. »Golaž«) ima sestavine in število porcij; v obrok dodaš »1/7 Golaž« in po želji še kaj zraven.
-- **Dnevni cilj:** v Nastavitvah vpišeš cilj za kcal, beljakovine, OH in maščobe; kar je večje od 0, se na dnevnem pregledu prikaže kot krožni graf.
+- **Dnevni cilj:** v Nastavitvah vpišeš cilj za kcal, beljakovine, OH, maščobe in vlaknine; kar je večje od 0, se na dnevnem pregledu prikaže kot krožni graf.
 - **Vsi podatki samo na napravi** (localStorage), brez strežnika; ročni izvoz/uvoz kopije v Nastavitvah.
 - Brez build koraka za frontend: čisti HTML, CSS in JS. Deluje tudi brez povezave (service worker).
 
@@ -47,6 +47,6 @@ Odpri URL v Safariju → **Deli → Dodaj na začetni zaslon**. Tako aplikacija 
 - `sh:day:YYYY-MM-DD` – `{entries:[{id, meal, name, grams, per100, n, kind:'product'|'batch', refId}]}`
 - `sh:batches` – `{ [id]: {id, name, date, items:[{id,pid,name,grams,per100}], servings, eaten (porcije), done} }`
 - `sh:day:*` vnos iz kuhe: `{kind:'batch', refId, portions, servings, per1 (hranila na porcijo), n}`
-- `sh:settings` – `{lastExport, goals:{kcal,protein,carb,fat}}` (0 = brez cilja)
+- `sh:settings` – `{lastExport, goals:{kcal,protein,carb,fat,fiber}}` (0 = brez cilja)
 
 Hranilne vrednosti © prispevki Open Food Facts, licenca ODbL.

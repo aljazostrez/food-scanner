@@ -245,6 +245,14 @@ function ring(pct, size, sw, col) {
   return `<svg width="${size}" height="${size}" viewBox="0 0 ${size} ${size}" aria-hidden="true"><circle cx="${h}" cy="${h}" r="${r}" fill="none" stroke="var(--line)" stroke-width="${sw}"/>${p > 0 ? `<circle cx="${h}" cy="${h}" r="${r}" fill="none" stroke="var(${col})" stroke-width="${sw}" stroke-linecap="round" stroke-dasharray="${(c * p).toFixed(2)} ${(c + 1).toFixed(2)}" transform="rotate(-90 ${h} ${h})"/>` : ''}</svg>`;
 }
 const pctTxt = (v, g) => `${Math.round(v / g * 100)} %`;
+function fiberRow(v, g) {
+  const p = Math.max(0, Math.min(100, v / g * 100));
+  return `<div style="display:flex;flex-direction:column;gap:8px;border-top:1px solid var(--line2);padding-top:14px">
+    <div class="row between"><span class="row sub" style="gap:6px;font-size:12px;font-weight:500"><span class="dot" style="background:var(--fib)"></span>Vlaknine</span>
+      <span class="num"><strong style="font-size:17px">${fmt(v)}</strong> <span class="sub">/ ${f0(g)} g · ${pctTxt(v, g)}</span></span></div>
+    <div class="bar" role="img" aria-label="Vlaknine: ${fmt(v)} od ${f0(g)} g"><div style="width:${p.toFixed(1)}%;background:var(--fib);border-radius:5px"></div></div>
+  </div>`;
+}
 function goalCard(tot) {
   const G = goals();
   let top;
@@ -270,6 +278,7 @@ function goalCard(tot) {
   return `<div class="card" style="display:flex;flex-direction:column;gap:16px">
     ${top}
     <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;border-top:1px solid var(--line2);padding-top:14px">${MACROS.map(macro).join('')}</div>
+    ${G.fiber > 0 ? fiberRow(tot.fiber, G.fiber) : ''}
   </div>`;
 }
 
@@ -473,8 +482,8 @@ function vEdit() {
   <button class="btn" data-act="saveEdit">Shrani</button><button class="btn danger" data-act="delEdit">Odstrani</button></div>`;
 }
 
-const GOALK = ['kcal', 'protein', 'carb', 'fat'];
-const GOALL = {kcal: 'Energija kcal', protein: 'Beljakovine g', carb: 'Oglj. hidrati g', fat: 'Maščobe g'};
+const GOALK = ['kcal', 'protein', 'carb', 'fat', 'fiber'];
+const GOALL = {kcal: 'Energija kcal', protein: 'Beljakovine g', carb: 'Oglj. hidrati g', fat: 'Maščobe g', fiber: 'Vlaknine g'};
 const goals = () => S.settings.goals || {};
 const hasGoals = () => GOALK.some(k => goals()[k] > 0);
 function goalHint() {
